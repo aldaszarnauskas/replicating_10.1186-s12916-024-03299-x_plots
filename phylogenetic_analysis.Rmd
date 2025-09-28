@@ -1,0 +1,949 @@
+---
+title: "Investigation of the microbiome dataset"
+author: "Aldas Zarnauskas"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r libraries}
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(ggplot2) # Plotting
+library(phyloseq)
+library(stringr)
+library(taxonomizr) # To obtain NCBI tax ID numbers
+library(patchwork)
+library(cowplot)
+library(ggtext)
+```
+
+
+```{r}
+# rm(list = ls(all.names = TRUE))
+```
+
+
+```{r Helper Functions}
+# Function to get the lowest non-NA value in a row
+GetLowestTaxon <- function(row) {
+  # Reverse the row to check from Order up to Domain
+  reversed_row <- rev(row)
+  
+  # Find the first non-NA value
+  lowest_name <- NA
+  for (name in reversed_row) {
+    if (!is.na(name)) {
+      lowest_name <- name
+      break # Found the lowest, exit loop
+    }
+  }
+  return(lowest_name)
+}
+
+# Define a function to calculate geometric mean
+GeometricMean <- function(x, pseudocount = 1e-8) {
+  # Calculate the geometric mean
+  exp(mean(log(x + pseudocount)))
+}
+```
+
+# ---- Create Phyloseq Object ----
+# 1. Create an OTU table
+# 2. Create a Metadata df
+# 3. Create a phyloseq object with an OTU table and medata df
+
+
+1. Create an OTU table and taxtable
+In this section, we will create two objects, an OTU table and taxtable. Both objects are dataframes with rownames as the tax ID of the lowest taxonomic classification. The column names corresponds to sample names in OTU table and the taxonomic classification in taxtable. Firstly, we will load the counts to create the initial version of the otu table, where rows are species and columns are samples. Then, we will remove the rows that do not have a tax ID number. Although, to find out which species do not have tax ID number, we will create a taxtable. Consequently, the species without an assigned tax ID number will be removed from the initial OTU table to finish cleaning it.
+
+```{r}
+# Load in the counts
+counts_mpa <- read.csv("../gdrive/kraken_reports/combined_mpa.report",
+  sep = "\t", row.names = 1)
+# Define which rows to keep in the counts
+rows_to_keep <- grepl("k__", rownames(counts_mpa))
+# Keep only the defined rows in the counts
+counts_mpa <- counts_mpa[rows_to_keep, ]
+
+
+# Get the coalesced taxon groups from the counts table to separate them into a
+# separate taxa
+taxa_coalesced <- rownames(counts_mpa) %>% 
+  as.data.frame() %>% 
+  rename(taxa = ".")
+# Separate the taxon groups into separate columns and remove binary operators
+taxtable <- taxa_coalesced %>%
+  separate(taxa,
+    into = c(
+      "Domain", "Kingdom", "Phylum", "Class", "Order", "Family",
+      "Genus", "Species"
+    ),
+    sep = "\\|", fill = "right"
+  ) %>%
+  mutate(across(everything(), ~ gsub(".*__", "", .)))
+```
+
+In the following chunk, we will obtain the tax ID number of the lowest taxa in the taxtable for each row. We will rename the rows of OTU table and taxtable with this ID so that both of them would be connected by the taxa ID number.
+
+```{r}
+# Obtain the lowest taxa for each row in taxtable to get tax ID numbers
+lowest_taxa_names <- apply(taxtable, 1, GetLowestTaxon)
+# Replace _ with the empty space in the taxa name
+lowest_taxa_names <- str_replace_all(lowest_taxa_names, "_", " ")
+
+
+# Use the function getNamesAndNodes() if you haven't yet downloaded names and 
+# nodes datasets from taxonomy.sqlite
+# getNamesAndNodes()
+# Read names and nodes datasets if you haven't done yet to get the tax ID number
+# for the lowest taxa name
+read.names.sql("names.dmp", "taxonomy.sqlite")
+read.nodes.sql("nodes.dmp", "taxonomy.sqlite")
+# Get the NCBI tax ID number for lowest taxa names
+taxids <- getId(lowest_taxa_names, "taxonomy.sqlite", onlyScientific = TRUE)
+# Remove the second tax ID number for the taxons that were assigned with two
+# taxa IDs, due to ambiguity, in the previous line.
+taxids <- gsub(",.*", "", taxids)
+
+
+# Remove the rows in taxtable and counts that does not have an 
+# NCBI tax ID number. This will ensure that both tables have rows in common
+# Keep rows with tax ID number
+taxtable <- taxtable[!is.na(taxids), ] %>% as.matrix()
+# Keep rows with tax ID number
+counts_mpa <- counts_mpa[!is.na(taxids), ]
+# Rename the rows with tax ID number
+rownames(taxtable) <- taxids[!is.na(taxids)]
+# Rename the rows with tax ID number
+rownames(counts_mpa) <- taxids[!is.na(taxids)]
+
+
+# Create a taxtable variable
+taxtable <- tax_table(taxtable)
+```
+
+
+
+
+#### 2. Create a Metadata df
+
+```{r}
+# Load the metadata
+metadata <- read.csv("metadata.csv", row.names = 2)
+
+# Select only the necessary columns
+metadata <- metadata[, c("Subject", "patientID", "time")]
+
+# Calculate how many times the name of each subject appears in the table. If the
+# name of the patient appears once, then, there is the data of that patient only
+# for the first observation. If the names appears twice, then, there is details
+# about the patient for both timepoints, timepoint 1 and 2.
+
+# Create a frequency table on how many times a patients name appear in the list
+# so you would know if the patient participated only at timepoint 1 or at both
+# timepoints.
+sub_freq <- metadata$Subject %>%
+  table() %>%
+  as.data.frame()
+# Rename the columns with logical names
+colnames(sub_freq) <- c("Subject", "two_observations")
+# Set the values to true if the name of the patient appears twice, else false
+sub_freq$two_observations <- sub_freq$two_observations == 2
+
+
+# Add a new columnd to metadata if a patient was present at both timepoints
+metadata_updated <- merge(metadata, sub_freq, by = "Subject")
+rownames(metadata_updated) <- rownames(metadata)
+# Add a new column with SRR numbers to a metadata
+metadata_updated$SRR <- rownames(metadata)
+# Simplify the time variables to T followed by a number
+metadata_updated <- metadata_updated %>% mutate(
+  time = ifelse(time == "time1", "T1", "T2")
+)
+# Simplify the subject variables
+metadata_updated$Subject <- gsub("ubj", "", metadata_updated$Subject)
+# Convert a metadata df to a phyloseq compatible object
+sample_metadata <- sample_data(metadata_updated)
+```
+
+
+#### 3. Create a phyloseq object with an OTU table and medata df
+
+```{r}
+# Rename the columns with patients names
+colnames(counts_mpa) <- rownames(metadata)
+# Convert counts to a phyloseq compatible object
+otu <- otu_table(counts_mpa, taxa_are_rows = T)
+
+
+# Create a phyloseq object
+physeq <- phyloseq(otu, sample_metadata, taxtable)
+
+
+# Prune OTUs that are not present in at least one sample
+ps <- prune_taxa(taxa_sums(physeq) > 0, physeq)
+# Check what domains are present in the dataset
+# unique(tax_table(ps)[, "Phylum"]) # Only bacteria contains are present
+# Keep only Bacteria and discard Archae, Eukarya, and Viral counts
+```
+```{r}
+# List all objects in the environment
+all_objects <- ls()
+
+# Specify the object you want to keep
+object_to_keep <- c("ps", "GeometricMean")
+
+# Create a list of objects to remove
+objects_to_remove <- setdiff(all_objects, object_to_keep)
+
+# Remove the objects
+rm(list = objects_to_remove)
+```
+
+#---- Stacked Bar Plots ----
+In this code chunk, we will plot two bar plots of the kingdom and class taxa frequencies in the counts.
+
+```{r}
+barplot_kingdom <- plot_bar(
+  ps, x = "time", fill = "Kingdom", facet_grid = ~Subject) +
+  
+  
+  labs(
+    title = "Kingdom Composition Over Time per Subject",
+    x = "Time Point",
+    y = "Counts" 
+  ) +
+  
+  
+  facet_wrap(~Subject, nrow = 4) +
+
+  
+  theme_test() +
+  
+  
+  theme(
+    axis.text.x = element_text(angle = 0, hjust = 1), # Rotate x-axis labels
+    panel.grid.major.y = element_line(color = "gray", 
+    size = .5, linetype = "dashed"),
+    panel.background = element_rect(fill = "grey90")
+  )
+
+
+barplot_class <- plot_bar(
+  ps, x = "time", fill = "Class", facet_grid = ~Subject) +
+  
+  
+  labs(
+    title = "Kingdom Composition Over Time per Subject",
+    x = "Time Point",
+    y = "Counts" 
+  ) +
+  
+  
+  facet_wrap(~Subject, nrow = 4) +
+
+  
+  theme_test() +
+  
+  
+  theme(
+    axis.text.x = element_text(angle = 0, hjust = 1), # Rotate x-axis labels
+    panel.grid.major.y = element_line(color = "gray", 
+    size = .5, linetype = "dashed"),
+    panel.background = element_rect(fill = "grey90")
+  )
+
+barplot_kingdom
+barplot_class
+```
+
+#---- Selecting Samples ----
+In further analysis, include only the samples of the patients with the data for both timepoints.
+
+
+```{r}
+# Include only the samples of patients with the data at two timepoints for 
+# further analysis.
+ps_two_observations <- subset_samples(ps, two_observations == T)
+```
+
+
+
+#---- Alpha Diversity Meassures, Observed Richness and Shannon Diversity  ----
+In this section, we will plot two box plots, Observed richness and Shannon diversity, respectively, between the two timepoints. We will use the wilcoxon signed ranked test to test the significance between the two groups with alpha=0.05.
+
+```{r}
+# Plot the boxplot of the Observed richness between the two timepoints
+p_observed <- plot_richness(
+  ps_two_observations, "time", "time", measures = "Observed")
+# Get the Observed richness of samples at timepoint 1
+observed_t1 <- p_observed$data[
+  p_observed$data$variable == "Observed", ] %>% .[.$time == "T1", ]
+# Get the Observed richness of samples at timepoint 2
+observed_t2 <- p_observed$data[
+  p_observed$data$variable == "Observed", ] %>% .[.$time == "T2", ]
+# Perform wilcox test and save statistics to get p-value
+observed_wilcox <- wilcox.test(
+  observed_t1$value, observed_t2$value, paired = TRUE)
+
+
+p_observed <- p_observed +
+  
+  
+  annotate("text",
+    x = 1.5, y = 10000,
+    label = paste(
+      "P=", observed_wilcox$p.value %>% round(2)), size = 4, color = "black"
+  ) +
+  
+  
+  geom_boxplot(aes(fill = time)) +
+  
+  
+  theme_test() +
+  
+  
+  theme(
+    legend.position = "none",
+    panel.grid.major.y = element_line(color = "gray", size = .5, linetype = "dashed"),
+    panel.background = element_rect(fill = "grey90"),
+    plot.background = element_rect(fill = "grey95")
+  ) +
+  
+  
+  scale_fill_manual(values = c("darkseagreen", "darksalmon")) +
+  
+  
+  scale_color_manual(values = c("TRUE" = "darkslategray", "FALSE" = "darkslategray"))
+
+
+# Plot the boxplot of the Shannon diversity between the two timepoints
+p_shannon <- plot_richness(ps_two_observations, "time", "time", measures = "Shannon")
+# Get the Shannon diversity of samples at timepoint 1
+shannon_t1 <- p_shannon$data[
+  p_shannon$data$variable == "Shannon", ] %>% .[.$time == "T1", ]
+# Get the Shannon diversity of samples at timepoint 2
+shannon_t2 <- p_shannon$data[
+  p_shannon$data$variable == "Shannon", ] %>% .[.$time == "T2", ]
+# Perform wilcox test and save statistics to get p-value
+shannon_pval <- wilcox.test(shannon_t1$value, shannon_t2$value, paired = TRUE)
+
+
+p_shannon <- p_shannon +
+  
+  
+  annotate("text",
+    x = 1.5, y = 4,
+    label = paste("P=", shannon_pval$p.value %>% round(2)), size = 4, color = "black"
+  ) +
+  
+  
+  geom_boxplot(aes(fill = time)) +
+  
+  
+  theme_test() +
+  
+  
+  theme(
+    legend.position = "none",
+    panel.grid.major.y = element_line(color = "gray", size = .5, linetype = "dashed"),
+    panel.background = element_rect(fill = "grey90"),
+    plot.background = element_rect(fill = "grey95")
+  ) +
+  
+  
+  scale_fill_manual(values = c("darkseagreen", "darksalmon")) +
+  
+  
+  scale_color_manual(
+    values = c("TRUE" = "darkslategray", "FALSE" = "darkslategray")) +
+  
+  
+  labs(y = NULL)
+
+
+p_observed + p_shannon
+```
+
+
+#---- Principal Coordinate Analysis (PCoA) ----
+
+```{r}
+# Calculate the Bray-Curtis distance matrix for PCoA
+pcoa <- ordinate(ps_two_observations, method = "MDS", distance = "bray")
+
+
+# Get only the data of the PCoA for further analysis
+pcoa_data <- plot_ordination(
+  ps_two_observations, pcoa, color = "time", justDF = TRUE)
+
+
+# Get the x and y cordinates of the centroids for T1 and T2 for plotting
+centroids <- pcoa_data %>%
+  group_by(time) %>%
+  summarise(
+    cx = mean(Axis.1),
+    cy = mean(Axis.2),
+    .groups = "drop"
+  )
+
+
+# Merge pcoa data with centroid coordinates to for plotting a line between
+# the data point (PC1 and PC2) and the centroid 
+pcoa_data <- left_join(pcoa_data, centroids, by = "time")
+
+
+# Obtain the percentage on how much variability is explained by PC1 and PC2 for
+# x and y axis labelling, respectively.
+pcoa_percent <- pcoa$values$Relative_eig %>% 
+  .[1:2] %>% 
+  {. * 100} %>% 
+  {round(., 2)}
+
+
+# Plot the PC1 and PC2 of patient samples while grouped by timepoint.
+# This plot also include centroids for each timepoint.
+ggplot(pcoa_data, aes(x = Axis.1, y = Axis.2, fill = time)) +
+  
+  
+  # Plot centroids
+  geom_segment(aes(xend = cx, yend = cy), color = "darkgrey") +
+  
+  
+  # Define the parameters of the circles
+  geom_point(shape = 21, size = 4, colour = "darkgrey") +
+  # Define the fill manual for the circles
+  scale_fill_manual(values = c("darkseagreen", "darksalmon")) +
+  
+  
+  theme_test() +
+  
+  
+  theme(
+    legend.position = "none",
+    panel.grid.major.x = element_line(color = "gray", size = .2, linetype = "dashed"),
+    panel.grid.major.y = element_line(color = "gray", size = .2, linetype = "dashed"),
+    panel.background = element_rect(fill = "grey99")
+  ) +
+  
+  
+  xlab(paste0("PCoA1 (", pcoa_percent[1], "% explained variance)")) +
+  
+  
+  ylab(paste0("PCoA2 (", pcoa_percent[2],"% explained variance)"))
+```
+
+
+#---- Calculate Prevalence of Kefir species
+
+This list of microorganisms found in kefir were taken from: https://pmc.ncbi.nlm.nih.gov/articles/PMC4626640/
+
+```{r}
+# Get the full taxtable to fix the naming of the species
+tax_data <- tax_table(ps_two_observations)
+# Replace _ with the space in the species name in the taxtable
+tax_data[, "Species"] <- gsub("_", " ", tax_data[, "Species"])
+# Replace the tax table with the updated taxtable in the phyloseq object
+tax_table(ps_two_observations) <- tax_data
+
+
+# Load the kefir species so you could subset the ps object and have the counts
+# only for the kefir species
+kefir_species <- readLines("kefir_species.txt")
+# Subset the ps object with the kefir species to calculate the prevalence
+# of kefir species in patients samples.
+ps_kefir <- subset_taxa(ps_two_observations, Species %in% kefir_species)
+
+
+# Subset patient samples of T1 group to calculate kefir species prevalence in 
+# this group.
+ps_T1_prevalence <- subset_samples(ps_kefir, time == "T1") %>% 
+  # Set the cell value to True if count is not equal to 0, else, set to False 
+  # to calculate the number of samples where count is not 0
+  {(otu_table(.) > 0)} %>% 
+  # Calculate the prevalence in %
+  {apply(., 1, sum) / ncol(otu_table(.)) * 100} %>% 
+  # Clean the dataframe and add additional columns
+  as.data.frame(.) %>% 
+  {colnames(.) <- "Prevalence"; .} %>% 
+  # Add a species column
+  {.$Species <- tax_table(ps_kefir)[, "Species"] %>% as.vector(); .} %>% 
+  # Add time column
+  {.$Time <- "T1"; .}
+
+# Subset patient samples of T2 group to calculate kefir species prevalence in 
+# this group.
+ps_T2_prevalence <- subset_samples(ps_kefir, time == "T2") %>% 
+  # Set the cell value to True if count is not equal to 0, else, set to False 
+  # to calculate the number of samples where count is not 0
+  {(otu_table(.) > 0)} %>% 
+  # Calculate the prevalence in %
+  {apply(., 1, sum) / ncol(otu_table(.)) * 100} %>% 
+  # Clean the dataframe and add additional columns
+  as.data.frame(.) %>% 
+  {colnames(.) <- "Prevalence"; .} %>% 
+  # Add a species column
+  {.$Species <- tax_table(ps_kefir)[, "Species"] %>% as.vector(); .} %>% 
+  # Add time column
+  {.$Time <- "T2"; .}
+
+
+# Bind the prevalence of T1 and T2 into one df for plotting
+prevalence <- rbind(ps_T1_prevalence, ps_T2_prevalence)
+
+
+# Plot the prevalence of T1 and T2 patient's groups
+ggplot(prevalence, aes(x = Species, y = Prevalence, fill = Time)) +
+  
+  
+  # Choose the parameters of the barplot
+  geom_bar(position = "dodge", stat = "identity") +
+  
+  
+  # Flip the axes
+  coord_flip() +
+  
+  
+  ylab("Prevalence (%)") +
+  
+  
+  xlab("Kefir species (n=19)") +
+  
+  
+  theme_test() +
+  
+  
+  theme(
+    panel.grid.major.y = element_line(color = "gray", size = .2, linetype = "solid"),
+    panel.background = element_rect(fill = "grey90")
+  ) +
+  
+  
+  scale_fill_manual(
+    name = "Timepoint",
+    labels = c("T1 (n=13)", "T2 (n=13)"),
+    values = c("darkseagreen", "darksalmon")
+  ) +
+  
+  
+  # Place the prevalence values to the left to the bar
+  geom_text(aes(label = paste0(round(Prevalence, 1), "%"), , hjust = -0.1, group = Time),
+    position = position_dodge(width = .9)
+  ) +
+  
+  
+  ylim(0, 100)
+
+```
+
+
+
+#---- Gut Microbiome Wellness Index (GMWI)
+The lists of health prevalent and health scarce microbiome species were taken from this publication: https://bmcmedicine.biomedcentral.com/articles/10.1186/s12916-024-03299-x#MOESM1
+
+You have to calculate the GMWI index while including the counts of all GMWI species, even the ones that are absent in all samples. If a species is absent in all samples, then, set the counts of that species in all samples as zero and include that species in GMWI index calculation. 
+
+GMHP is the geometric mean of the relative abundances of a predetermined list of health-prevalent species.
+
+GMHS is the geometric mean of the relative abundances of a predetermined list of health-scarce species.
+
+The GMWI is a logarithmic ratio of the collective abundances of these two groups of species. It is computed as follows: GMWI=log10(GMhp/GMhs)
+
+```{r}
+# Define a list of health prevalent bacteria species
+health_prevalent <- readLines("health_prevalent.txt")
+# Define a list of health scarce bacteria species
+health_scarce <- readLines("health_scarce.txt")
+# Combine health prevalent and scarce lists in to a single GMWI species list
+GMWI_species <- c(health_prevalent, health_scarce)
+# Subset only the GMWI species
+ps_GMWI <- subset_taxa(ps_two_observations, Species %in% GMWI_species)
+
+
+# Get the otu table of the GMWI species
+ps_GMWI_otu <- otu_table(ps_GMWI) %>% 
+  # Set the rownames for GMWI species names
+  {rownames(.) <- tax_table(ps_GMWI)[, "Species"] %>% as.vector(); .}
+
+# Get the list of GMWI species that were absent in all samples in OTU table to
+# include these species in the GMWI index calculation, except, set the counts
+# equal to zero
+not_present_species <- setdiff(GMWI_species, row.names(ps_GMWI_otu))
+
+# Create a dataframe of absent species with zero counts to stack this dataframe
+# with the OTU counts of present species in patient samples
+absent_species_counts <- rep(
+  0, length(not_present_species) * ncol(ps_GMWI_otu)) %>% 
+  # Reshape the vector into a matrix
+  {matrix(
+  .,
+  nrow = length(not_present_species),
+  ncol = ncol(ps_GMWI_otu),
+  #byrow = 0 # Fill the matrix row by row
+)} %>% 
+  # Set the rownames and colnames of a new matrix
+  {rownames(.) <- not_present_species; .} %>% 
+  {colnames(.) <- colnames(ps_GMWI_otu); .} %>% 
+  {as.data.frame(.); .}
+
+
+# Bind the absent in present species in one df for further GMWI calculatins
+GMWI_counts <- rbind(absent_species_counts, ps_GMWI_otu)
+
+
+# Get the sample names of timepoint 1 and timepoint 2 to separate GMWI species
+# counts into two dataframes based on the timepoint
+sample_names_T1 <- subset_samples(ps_two_observations, time == "T1") %>%
+  sample_data() %>%
+  rownames()
+sample_names_T2 <- subset_samples(ps_two_observations, time == "T2") %>%
+  sample_data() %>%
+  rownames()
+
+
+# Get the health prevalent bacteria species of T1 samples for GMWI calculation
+GMhp_T1 <- GMWI_counts[health_prevalent, sample_names_T1]
+# Get the health scarce bacteria species of T1 samples for GMWI calculation
+GMhs_T1 <- GMWI_counts[health_scarce, sample_names_T1]
+# Calculate GMWI of T1 samples
+GMWI_T1 <- (apply(GMhp_T1, 2, GeometricMean) /
+  apply(GMhs_T1, 2, GeometricMean)) %>% log10()
+
+# Get the health prevalent bacteria species of T2 samples for GMWI calculation
+GMhp_T2 <- GMWI_counts[health_prevalent, sample_names_T2]
+# Get the health scarce bacteria species of T2 samples for GMWI calculation
+GMhs_T2 <- GMWI_counts[health_scarce, sample_names_T2]
+# Calculate GMWI of T2 samples
+GMWI_T2 <- (apply(GMhp_T2, 2, GeometricMean) /
+  apply(GMhs_T2, 2, GeometricMean)) %>% log10()
+
+
+# Merge GMWI of T1 and T2 samples and include the time variable info in new df
+GMWI_combined <- rbind(
+  data.frame(Timepoint = "T1", GMWI = GMWI_T1),
+  data.frame(Timepoint = "T2", GMWI = GMWI_T2)
+)
+# Add subject information from the metadata
+GMWI_combined <- data.frame(sample_data(ps_two_observations)) %>% 
+  {merge(GMWI_combined, .[c("Subject")], by = "row.names")}
+
+
+# Calculate GMWI p-val between T1 and T2 using wilcox paired test
+GMWI_pval <- wilcox.test(
+  GMWI_combined[GMWI_combined$Timepoint == "T1", ]$GMWI,
+  GMWI_combined[GMWI_combined$Timepoint == "T2", ]$GMWI,
+  paired = TRUE
+)
+
+
+# Plot the boxplot of GMWI value of a sample on the y axis and timepoint on the x axis
+ggplot(GMWI_combined, aes(x = Timepoint, y = GMWI, fill = Timepoint)) +
+  
+  
+  geom_boxplot() +
+  
+  
+  # Connect the points between T1 and T2 for each patient's samples with a line
+  geom_line(aes(group = Subject), color = "gray50") +
+  
+  
+  # Plot the dots for each sample
+  geom_point(
+    color = "gray50", fill = "white", stroke = 0.5, shape = 21, size = 3
+    ) +
+  
+  
+  theme_test() +
+  
+  
+  theme(
+    legend.position = "none",
+    panel.grid.major.y = element_line(color = "gray", size = .2, linetype = "solid"),
+    panel.background = element_rect(fill = "grey90")
+  ) +
+  
+  
+  scale_fill_manual(
+    name = "Timepoint",
+    labels = c("T1 (n=13)", "T2 (n=13)"),
+    values = c("darkseagreen", "darksalmon")
+  ) +
+  
+  
+  scale_x_discrete(labels = c("T1\n(n=13)", "T2\n(n=13)")) +
+  
+  
+  # Place the GMWI index pval between T1 and T2 on the plot
+  annotate("text",
+    x = 1.5, y = 0,
+    label = paste0("P=", round(GMWI_pval$p.value, 3)), size = 4
+  ) +
+  
+  
+  labs(x = NULL, y = "Gut Microbiome Wellness Index (GMWI)")
+```
+
+
+#---- Calculate log2FC and prevalence for GMWI Species ----
+```{r}
+# Sum the counts across samples for species and check if the sum is not zero
+# to get the name of the species that are present in at least one sample
+present_T1_T2 <- apply(GMWI_counts, 1, sum) != 0
+# Select the species that are present in at least one sample
+GMWI_subset <- GMWI_counts[present_T1_T2, ]
+# Separate GMWI subset counts in to two dataframes by timepoint, T1 and T2 to 
+# calculate geometric mean for each timepoint.
+samples_T1 <- GMWI_subset[, sample_names_T1]
+samples_T2 <- GMWI_subset[, sample_names_T2]
+
+
+# Calculate geometric mean for T1 and T2 samples for further log2FC calculations
+geometric_mean_T1 <- apply(samples_T1, 1, GeometricMean)
+geometric_mean_T2 <- apply(samples_T2, 1, GeometricMean)
+
+
+# Calculate log2FC between T1 and T2 samples for each species
+log2FC <- log2(geometric_mean_T2 / geometric_mean_T1) %>% 
+  # Create a dataframe
+  {data.frame(log2FC = .)} %>%
+  # Create a new column that specifies if log2FC is positive or negative
+  mutate(change = ifelse(log2FC >= 0, "Positive", "Negative")) %>%
+  # Arrange the df in a ascending order based on log2FC values
+  arrange(log2FC)
+
+
+# Calculate the prevalence for GMWI species
+GMWI_prevalence <- (GMWI_counts > 0) %>% 
+  apply(., 1, sum) / ncol(GMWI_counts) * 100
+# Merge prevalence and log2FC into one dataframe for plotting
+GMWI_prevalence_log2FC <- GMWI_prevalence %>% as.data.frame() %>% 
+  {colnames(.) <- "prevalence"; .} %>% 
+  merge(log2FC, ., by = "row.names")
+```
+
+
+#---- Permutation Analysis to obtain the pval for the log2FC
+In this permutation analysis, we will perform n permutations to obtain the pval
+for the log2FC. The sample names for the counts will be randomly mixed through
+each permutation and the log2FC calculated for each species. We will repeat this
+n times and then will count the number of times that observed absolute value was
+equal or higher than the absolute permutation value. Furthermore, the obtained
+value is divided by the # permutations to obtain the pval.
+
+To get a pval, you need to divide the number of how many times the absolute observed log2FC value exceeded an absolute simulated log2FC value. Then, divided the resulting number by the n permutations to get a pval.
+```{r}
+# Get the sample names to randomly shuffle them during permutation
+samples <- colnames(GMWI_subset)
+
+
+# Define how many permutations you will perform
+n_permutations <- 10000
+
+
+# Create an empty dataframe with rownames as species to store permutation scores
+log2FC_df <- GMWI_prevalence_log2FC[c("Row.names")] %>%
+  as.data.frame() %>%
+  # Set the species to rownames
+  column_to_rownames(., var = "Row.names")
+
+
+# Perform n permutations
+for (i in 1:n_permutations) {
+  
+  # Shuffle the sample names
+  samples_shuffled <- sample(samples)
+  
+  # Separate shuffled sample names into two groups
+  sample_names_1 <- samples_shuffled[1:13]
+  sample_names_2 <- samples_shuffled[14:26]
+  
+  
+  # Separate counts into two groups, samples_1 and samples_1
+  samples_1 <- GMWI_subset[, sample_names_1]
+  samples_2 <- GMWI_subset[, sample_names_2]
+  
+  
+  # Apply the geometric mean calculation for each group
+  geometric_mean_T1 <- apply(samples_1, 1, GeometricMean)
+  geometric_mean_T2 <- apply(samples_2, 1, GeometricMean)
+  
+  
+  # Calculate the log2FC change
+  log2FC_permutation <- log2(geometric_mean_T2 / geometric_mean_T1)
+
+  
+  # Store the log2FC in the df
+  log2FC_df[[paste0("log2FC_v", i)]] <- log2FC_permutation
+}
+
+
+# Create a vector with 0s for each specie to store the pval of log2FC
+p_vals <- rep(NA, nrow(log2FC))
+names(p_vals) <- rownames(log2FC)
+
+
+# Calculate the pval for each species
+for (i in 1:nrow(log2FC)) {
+  p_vals[i] <- sum(abs(log2FC$log2FC[i]) >= abs(log2FC_df[i, ])) / 
+    n_permutations
+}
+
+# Check out the pvals for each species
+p_vals
+
+
+# Add the pvals to a df
+GMWI_prevalence_log2FC$log2FC_pval <- p_vals
+```
+
+
+#---- Draw the vertical bar plot with prevalence, pval and log2FC
+```{r}
+# Rename the columns of the main results data frame. 
+colnames(GMWI_prevalence_log2FC) <- c("species", "log2FC", "change",
+                                     "prevalence", "log2FC_pval")
+
+# Determine the absolute maximum log2FC value (either positive or negative).
+# This is used to create a symmetrical Y-axis limit (ylim) in the final plot.
+y_val <- max(abs(min(GMWI_prevalence_log2FC$log2FC)), 
+             max(GMWI_prevalence_log2FC$log2FC))
+
+# --- Data Preparation for Visualization ---
+
+# Create a new categorical column ('pval_significance') based on the permutation P-value.
+# This will be used to color-code the points in the plot (Significant < 0.05).
+GMWI_prevalence_log2FC <- GMWI_prevalence_log2FC %>%
+  mutate(
+    pval_significance = ifelse(log2FC_pval < 0.05, 
+                               "Significant", "Not Significant")
+  )
+
+# Create a new column ('GMWI_type') that embeds HTML/Markdown formatting
+# into the species name based on whether it is a 'health_scarce' species.
+# This is required for the `ggtext::element_markdown()` theme later.
+GMWI_prevalence_log2FC <- GMWI_prevalence_log2FC %>%
+  mutate(
+    GMWI_type = ifelse(
+      species %in% health_scarce,
+      paste0("<span style='color:brown;'>", species, "</span>"), # Health-scarce (brown text)
+      paste0("<span style='color:blue;'>", species, "</span>")    # Health-prevalent (blue text)
+    )
+  )
+
+# Create a data frame for defining background color breaks in the plot.
+# This creates two continuous regions on the log2FC axis: negative and positive.
+data_breaks <- data.frame(
+  # xmin/xmax span the entire species axis (Inf means infinity)
+  xmin = c(-Inf, -Inf),
+  xmax = c(Inf, Inf),
+  # ymin/ymax define the ranges on the log2FC axis:
+  ymin = c(-Inf, 0),    # Area for negative log2FC (T1 > T2)
+  ymax = c(0, Inf),     # Area for positive log2FC (T2 > T1)
+  colors = c("darkseagreen", "darksalmon")
+)
+
+# --- Start ggplot Construction ---
+
+# Initialize the ggplot object:
+# X-axis: Reorder species based on log2FC value (for waterfall/sorted plot look)
+# Y-axis: log2FC value
+p <- ggplot(GMWI_prevalence_log2FC, aes(
+  x = reorder(GMWI_type, log2FC), y = log2FC)
+  ) +
+
+  # Add background colors for visual guidance (T1 vs T2)
+  geom_rect(
+    data = data_breaks,
+    aes(
+      xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax,
+      fill = colors # Use the colors defined in data_breaks
+    ),
+    alpha = 0.1, # Light transparency
+    inherit.aes = FALSE, show.legend = F
+  ) +
+  # This geom_bar is an empty placeholder, often used to reserve space
+  geom_bar(position = "dodge", stat = "identity", fill = NA) +
+  # Set axis labels
+  ylab("log2(fold-change) of relative abundances of microbial species from\nTimepoint 1 to Timepoint 2") +
+  xlab("GMWI species") +
+  # Use a clean, simple theme
+  theme_test() +
+  # Customize theme elements
+  theme(
+    panel.grid.major.y = element_line(color = "gray", 
+                                      size = .2, linetype = "solid"),
+    panel.background = element_rect(fill = "grey90"),
+    # IMPORTANT: Render the Y-axis text (species names) as markdown/HTML
+    axis.text.y = ggtext::element_markdown(),
+    # Customize the legend title (not strictly necessary here but included for reference)
+    legend.title = element_text(angle = 270),
+  ) +
+
+  # Use guides() to control the appearance of the 'size' legend
+  guides(size = guide_legend(reverse = T, title.position = "right")) +
+  # Set symmetrical Y-axis limits using the pre-calculated y_val
+  ylim(-y_val, y_val) +
+  
+  # Add the vertical line segments from the 0-line to the log2FC point.
+  # This creates the 'bar' effect without using geom_bar (which can interfere with coord_flip).
+  geom_segment(aes(x = GMWI_type, xend = GMWI_type, y = 0, yend = log2FC),
+               color = "black", linewidth = 1
+  ) +
+
+  # Add the points (dots) at the top of the segments.
+  # Size is mapped to 'prevalence', Color is mapped to 'pval_significance'.
+  geom_point(aes(size = prevalence, color = pval_significance)) +
+  
+  # Manually define the size scale for prevalence (1-100%)
+  scale_size_continuous(
+    range = c(1, 5), breaks = c(1, 15, 30, 100),
+    limits = c(0, 100), # Ensure the range goes to 100%
+    name = "Prevalence (%)" # Set the legend title here
+  ) +
+
+  # Manually define the color scale for significance
+  scale_color_manual(
+    values = c("Significant" = "yellow", "Not Significant" = "grey"),
+    labels = c("Significant" = "P<0.05", "Not Significant" = "P>=0.05")
+  ) +
+  # Set remaining labels
+  labs(
+    title = "", # Title is added later with cowplot
+    color = "", # Removes the 'color' legend title
+    size = "Prevalence (%)"
+  ) +
+  # Flip the coordinate system to make it a horizontal bar plot (log2FC on X, species on Y)
+  coord_flip() +
+
+  # Add a distinct horizontal line at Y=0 (the no-change line)
+  geom_hline(yintercept = 0, color = "black", linewidth = 0.25)
+
+
+# --- Add External Labels using cowplot (ggdraw) ---
+
+# Use ggdraw (from the cowplot package) to add labels outside the main plot area
+# to indicate which side represents Timepoint 1 vs Timepoint 2.
+ggdraw(p) +
+  # Add text label for the negative log2FC region (Higher in T1)
+  draw_label("Higher in Timepoint 1 samples",
+            x = 0.25, y = 0.975,
+            hjust = 0, vjust = 0,
+            size = 10,
+            fontface = "bold",
+            color = "darkseagreen"
+  ) +
+  # Add text label for the positive log2FC region (Higher in T2)
+  draw_label("Higher in Timepoint 2 samples",
+            x = 0.55, y = 0.975,
+            hjust = 0, vjust = 0,
+            size = 10,
+            fontface = "bold",
+            color = "darksalmon"
+  )
+```
