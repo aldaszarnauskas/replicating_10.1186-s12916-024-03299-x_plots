@@ -66,8 +66,7 @@ The R Markdown file ([`phylogenetic_analysis.Rmd`](./phylogenetic_analysis.Rmd))
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/aldaszarnauskas/replicating_10.1186-s12916-024-03299-x_plots
-.git
+   git clone https://github.com/aldaszarnauskas/replicating_10.1186-s12916-024-03299-x_plots.git
    cd replicating_10.1186-s12916-024-03299-x_plots
    ```
 
